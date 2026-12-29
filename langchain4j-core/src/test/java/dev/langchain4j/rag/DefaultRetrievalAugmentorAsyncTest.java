@@ -1,6 +1,5 @@
 package dev.langchain4j.rag;
 
-import dev.langchain4j.exception.AsyncNotSupportedException;
 import static java.util.Arrays.asList;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -8,15 +7,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.exception.AsyncNotSupportedException;
+import dev.langchain4j.exception.UnsupportedFeatureException;
 import dev.langchain4j.internal.CurrentInvocation;
 import dev.langchain4j.internal.VirtualThreadUtils;
 import dev.langchain4j.invocation.InvocationContext;
-
-import dev.langchain4j.data.message.AiMessage;
-import dev.langchain4j.exception.UnsupportedFeatureException;
-import dev.langchain4j.data.message.ChatMessage;
-import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.aggregator.DefaultContentAggregator;
 import dev.langchain4j.rag.content.injector.ContentInjector;
@@ -27,6 +25,7 @@ import dev.langchain4j.rag.query.Query;
 import dev.langchain4j.rag.query.router.DefaultQueryRouter;
 import dev.langchain4j.rag.query.transformer.DefaultQueryTransformer;
 import dev.langchain4j.rag.query.transformer.QueryTransformer;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
@@ -352,6 +351,100 @@ class DefaultRetrievalAugmentorAsyncTest {
                 .isExactlyInstanceOf(UnsupportedFeatureException.class)
                 .hasMessageContaining("retrieveAsync")
                 .hasMessageContaining("offloadBlocking(true)");
+    }
+
+    @Test
+    void augmentAsync_should_not_lose_an_in_flight_retrieval_when_a_query_is_repeated() throws Exception {
+        Query sameTextWithContext = Query.from("first", request().metadata());
+        QueryTransformer transformer = new DefaultQueryTransformer() {
+            @Override
+            public Collection<Query> transform(Query query) {
+                return List.of(Query.from("first"), sameTextWithContext, Query.from("first"));
+            }
+        };
+        List<Query> calls = new ArrayList<>();
+        CompletableFuture<List<Content>> first = new CompletableFuture<>();
+        ContentRetriever retriever = new FixedRetriever() {
+            @Override
+            public CompletableFuture<List<Content>> retrieveAsync(Query query) {
+                calls.add(query);
+                return calls.size() == 1 ? first : CompletableFuture.completedFuture(List.of(Content.from("other")));
+            }
+        };
+        RetrievalAugmentor augmentor = DefaultRetrievalAugmentor.builder()
+                .queryTransformer(transformer)
+                .queryRouter(new DefaultQueryRouter(retriever))
+                .build();
+
+        CompletableFuture<AugmentationResult> result = augmentor.augmentAsync(request());
+
+        assertThat(result.isDone()).isFalse();
+        assertThat(calls).containsExactly(Query.from("first"), sameTextWithContext);
+        first.complete(List.of(Content.from("original result")));
+        assertThat(result.get(5, SECONDS).contents())
+                .containsExactly(Content.from("original result"), Content.from("other"));
+    }
+
+    @Test
+    void augmentAsync_should_retrieve_equal_queries_only_once() throws Exception {
+        Query first = Query.from("first");
+        QueryTransformer transformer = new DefaultQueryTransformer() {
+            @Override
+            public Collection<Query> transform(Query query) {
+                return List.of(first, Query.from("first"), first);
+            }
+        };
+        List<Query> calls = new ArrayList<>();
+        CompletableFuture<List<Content>> pending = new CompletableFuture<>();
+        ContentRetriever retriever = new FixedRetriever() {
+            @Override
+            public CompletableFuture<List<Content>> retrieveAsync(Query query) {
+                calls.add(query);
+                return pending;
+            }
+        };
+        RetrievalAugmentor augmentor = DefaultRetrievalAugmentor.builder()
+                .queryTransformer(transformer)
+                .queryRouter(new DefaultQueryRouter(retriever))
+                .build();
+
+        CompletableFuture<AugmentationResult> result = augmentor.augmentAsync(request());
+
+        assertThat(result.isDone()).isFalse();
+        assertThat(calls).containsExactly(first);
+        pending.complete(List.of(Content.from("only once")));
+        assertThat(result.get(5, SECONDS).contents()).containsExactly(Content.from("only once"));
+    }
+
+    @Test
+    void augmentAsync_should_retrieve_same_text_with_different_metadata_independently_in_first_seen_order()
+            throws Exception {
+        Query withoutMetadata = Query.from("first");
+        Query withMetadata = Query.from("first", request().metadata());
+        QueryTransformer transformer = new DefaultQueryTransformer() {
+            @Override
+            public Collection<Query> transform(Query query) {
+                return List.of(withoutMetadata, withMetadata, withoutMetadata);
+            }
+        };
+        List<Query> calls = new ArrayList<>();
+        ContentRetriever retriever = new FixedRetriever() {
+            @Override
+            public CompletableFuture<List<Content>> retrieveAsync(Query query) {
+                calls.add(query);
+                String text = query.metadata() == null ? "without metadata" : "with metadata";
+                return CompletableFuture.completedFuture(List.of(Content.from(text)));
+            }
+        };
+        RetrievalAugmentor augmentor = DefaultRetrievalAugmentor.builder()
+                .queryTransformer(transformer)
+                .queryRouter(new DefaultQueryRouter(retriever))
+                .build();
+
+        AugmentationResult result = augmentor.augmentAsync(request()).get(5, SECONDS);
+
+        assertThat(calls).containsExactly(withoutMetadata, withMetadata);
+        assertThat(result.contents()).containsExactly(Content.from("without metadata"), Content.from("with metadata"));
     }
 
     // --- test doubles -------------------------------------------------------------------------------------------
